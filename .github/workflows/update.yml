@@ -1,0 +1,76 @@
+name: 공휴일 갱신
+
+on:
+  schedule:
+    - cron: '0 19 * * *'      # 매일 한국 시간 새벽 4시 (깃허브 시계는 UTC라 19시)
+  workflow_dispatch:           # Actions 화면에서 'Run workflow'로 바로 돌리기
+
+permissions:
+  contents: write              # holidays.json 기록
+  pages: write                 # 공휴일 파일 게시
+  id-token: write
+
+concurrency:
+  group: holidays
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 공휴일 받기 (실패·형식 이상·급감이면 여기서 멈춤)
+        id: fetch
+        env:
+          HOLIDAY_API_KEY: ${{ secrets.HOLIDAY_API_KEY }}
+        run: python3 fetch_holidays.py
+
+      - name: 바뀐 공휴일 기록
+        if: steps.fetch.outputs.changed == 'true'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add holidays.json
+          git commit -m "공휴일 갱신 $(TZ=Asia/Seoul date +%F)"
+          git push
+
+      - name: 매달 1일 확인 기록 (60일 동안 활동이 없으면 깃허브가 자동 실행을 끄기 때문)
+        if: steps.fetch.outputs.changed != 'true'
+        run: |
+          if [ "$(TZ=Asia/Seoul date +%d)" = "01" ]; then
+            TZ=Asia/Seoul date '+%F %T KST' > last_check.txt
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add last_check.txt
+            git commit -m "확인 기록 $(TZ=Asia/Seoul date +%F)"
+            git push
+          fi
+
+      - name: 게시된 파일과 비교 (같으면 배포 안 함)
+        id: cmp
+        run: |
+          OWNER=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          PUB="https://${OWNER}.github.io/${GITHUB_REPOSITORY#*/}/holidays.json"
+          if curl -sfL "$PUB" -o published.json && cmp -s published.json holidays.json; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"; echo "게시본과 같음"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "게시본과 다름 → 배포"
+          fi
+
+      - name: 게시할 파일 모으기
+        if: steps.cmp.outputs.deploy == 'true'
+        run: mkdir site && cp holidays.json site/
+
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.cmp.outputs.deploy == 'true'
+        with:
+          path: site
+
+      - name: 공휴일 파일 게시
+        id: deploy
+        if: steps.cmp.outputs.deploy == 'true'
+        uses: actions/deploy-pages@v5
